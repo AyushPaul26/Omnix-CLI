@@ -42,7 +42,7 @@ For a first contribution, choose one small issue, read the related code or docum
 For an engine change, run one relevant test before the full suite. For example:
 
 ```sh
-(cd cli/engine && uv run --frozen pytest -q tests/test_provider_config.py -k test_provider_config)
+(cd cli/engine && uv run --frozen pytest -q tests/test_provider_config.py)
 ```
 
 For a terminal change, select a Rust test by name:
