@@ -33,6 +33,19 @@ for behavior changes. For terminal changes, include the terminal, platform, size
 and screenshots or a transcript when relevant. For installer or packaging
 changes, use the [packaging guide](packaging/README.md).
 
+On Linux and macOS, build the native executable to run the pseudo-terminal
+tests for command insertion, execution, cancellation, and recovery:
+
+```sh
+cargo build --locked --release --manifest-path cli/terminal/Cargo.toml
+(cd cli/engine && OMNIX_NATIVE_BINARY=../terminal/target/release/omnix \
+  uv run --frozen pytest -q tests/test_tui_terminal.py -k native)
+```
+
+The tests use the development Python environment by default. Set
+`OMNIX_PYTHON` to the Python executable of a separately installed engine to
+exercise that environment, as the CLI package checks do.
+
 ## Open a pull request
 
 Keep each PR focused, link the issue, summarize user-facing changes, and record

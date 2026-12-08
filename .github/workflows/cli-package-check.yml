@@ -76,6 +76,15 @@ jobs:
           printf '' | TERM=dumb "$OMNIX_BINARY" | tee "$RUNNER_TEMP/omnix-tui-startup.txt"
           grep -q "Omnix CLI" "$RUNNER_TEMP/omnix-tui-startup.txt"
 
+      - name: Exercise the native terminal in a pseudo-terminal
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/omnix-test-environment
+        run: |
+          export OMNIX_NATIVE_BINARY="$GITHUB_WORKSPACE/$OMNIX_BINARY"
+          export OMNIX_PYTHON="$GITHUB_WORKSPACE/cli/engine/.venv/bin/python"
+          uv run --directory cli/engine --frozen --extra dev pytest -q \
+            tests/test_tui_terminal.py -k native
+
       - name: Verify local clean-install bundle, PATH, upgrade and uninstall
         run: |
           python packaging/verify-install.py \
