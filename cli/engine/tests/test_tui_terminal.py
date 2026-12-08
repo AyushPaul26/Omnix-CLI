@@ -1,8 +1,9 @@
-"""Render the actual installed command in a POSIX pseudo-terminal, not a fake UI."""
+"""Exercise the Python and native terminal entry points in a POSIX pseudo-terminal."""
 
 from __future__ import annotations
 
 import codecs
+import errno
 import os
 import select
 import struct
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pyte
@@ -23,7 +24,14 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX PTY integ
 
 
 class Terminal:
-    def __init__(self, workspace: Path, columns: int, rows: int, theme: str = "slate") -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        columns: int,
+        rows: int,
+        argv: list[str],
+        env: dict[str, str],
+    ) -> None:
         import fcntl
         import pty
         import termios
@@ -34,25 +42,20 @@ class Terminal:
         self.screen = pyte.Screen(columns, rows)
         self.stream = pyte.Stream(self.screen)
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        env = {**command_environment(), "TERM": "xterm-256color", "PROMPT_TOOLKIT_NO_CPR": "1"}
-        env.pop("NO_COLOR", None)
-        self.process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "omnix_cli.cli.main",
-                "--workspace",
-                str(workspace),
-                "--theme",
-                theme,
-            ],
-            stdin=self.slave,
-            stdout=self.slave,
-            stderr=self.slave,
-            cwd=workspace,
-            env=env,
-            start_new_session=True,
-        )
+        try:
+            self.process = subprocess.Popen(
+                argv,
+                stdin=self.slave,
+                stdout=self.slave,
+                stderr=self.slave,
+                cwd=workspace,
+                env={**env, "TERM": "xterm-256color"},
+                start_new_session=True,
+            )
+        except OSError:
+            os.close(self.master)
+            os.close(self.slave)
+            raise
 
     @property
     def text(self) -> str:
@@ -61,7 +64,13 @@ class Terminal:
     def send(self, value: bytes) -> None:
         os.write(self.master, value)
 
-    def wait(self, predicate: Callable[[], bool], timeout: float = 8) -> None:
+    def wait(
+        self,
+        predicate: Callable[[], bool],
+        timeout: float = 8,
+        *,
+        description: str = "Terminal condition",
+    ) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if select.select([self.master], [], [], 0.05)[0]:
@@ -72,7 +81,9 @@ class Terminal:
                 return
             if self.process.poll() is not None:
                 break
-        raise AssertionError(f"Terminal condition not reached:\n{self.text}")
+        raise AssertionError(
+            f"{description} not reached (process status: {self.process.poll()}):\n{self.text}"
+        )
 
     def drain(self) -> None:
         # A real terminal consumes the complete frame continuously, including SGR.
@@ -96,6 +107,15 @@ class Terminal:
         self.wait(lambda: self.process.poll() is not None, timeout=5)
         return self.process.wait(1)
 
+    def assert_mode_restored(self) -> None:
+        import termios
+
+        restored = termios.tcgetattr(self.slave)
+        # Darwin's volatile PENDIN bit can change when canonical input resumes.
+        restored[3] &= ~getattr(termios, "PENDIN", 0)
+        self.original_mode[3] &= ~getattr(termios, "PENDIN", 0)
+        assert restored == self.original_mode
+
     def close(self) -> None:
         if self.process.poll() is None:
             self.process.terminate()
@@ -109,12 +129,48 @@ class Terminal:
 
 
 @contextmanager
-def terminal(workspace: Path, columns: int, rows: int, theme: str = "slate") -> Iterator[Terminal]:
-    ui = Terminal(workspace, columns, rows, theme)
+def launch_terminal(
+    workspace: Path, columns: int, rows: int, argv: list[str], env: dict[str, str]
+) -> Iterator[Terminal]:
+    ui = Terminal(workspace, columns, rows, argv, env)
     try:
         yield ui
     finally:
         ui.close()
+
+
+@contextmanager
+def terminal(workspace: Path, columns: int, rows: int, theme: str = "slate") -> Iterator[Terminal]:
+    env = {**command_environment(), "PROMPT_TOOLKIT_NO_CPR": "1"}
+    env.pop("NO_COLOR", None)
+    argv = [
+        sys.executable,
+        "-m",
+        "omnix_cli.cli.main",
+        "--workspace",
+        str(workspace),
+        "--theme",
+        theme,
+    ]
+    with launch_terminal(workspace, columns, rows, argv, env) as ui:
+        yield ui
+
+
+@pytest.fixture
+def native_terminal(tmp_path: Path) -> Iterator[Terminal]:
+    binary = os.environ.get("OMNIX_NATIVE_BINARY")
+    if not binary:
+        pytest.skip("Set OMNIX_NATIVE_BINARY to the built Rust omnix executable")
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        "HOME": str(home),
+        "OMNIX_PYTHON": os.path.abspath(os.environ.get("OMNIX_PYTHON", sys.executable)),
+        "PYTHONUTF8": "1",
+    }
+    with launch_terminal(tmp_path, 120, 36, [str(Path(binary).resolve())], env) as ui:
+        ui.wait(lambda: "Omnix CLI" in ui.text, description="Native terminal startup")
+        yield ui
 
 
 @pytest.mark.parametrize("columns,rows", [(120, 36), (80, 24), (60, 20), (40, 16)])
@@ -123,8 +179,6 @@ def test_real_terminal_welcome_catalog_resize_and_clean_exit(
     columns: int,
     rows: int,
 ) -> None:
-    import termios
-
     with terminal(tmp_path, columns, rows) as ui:
         ui.wait(lambda: "source preview" in ui.text)
         assert "Window too small" not in ui.text
@@ -163,11 +217,7 @@ def test_real_terminal_welcome_catalog_resize_and_clean_exit(
         ui.wait(lambda: "again to exit" in ui.text)
         ui.send(b"\x03")
         assert ui.wait_for_exit() == 0
-        restored = termios.tcgetattr(ui.slave)
-        # Darwin's volatile PENDIN bit can change when canonical input resumes.
-        restored[3] &= ~getattr(termios, "PENDIN", 0)
-        ui.original_mode[3] &= ~getattr(termios, "PENDIN", 0)
-        assert restored == ui.original_mode
+        ui.assert_mode_restored()
 
 
 def test_real_terminal_runs_commands_and_recovers_from_error(tmp_path: Path) -> None:
@@ -204,3 +254,70 @@ def test_real_terminal_themes_render_without_traceback(tmp_path: Path, theme: st
             assert ui.screen.buffer[0][0].bg == "eef2f7"
         ui.send(b"\x04")
         assert ui.wait_for_exit() == 0
+
+
+@pytest.mark.parametrize("insert_key", [b"\t", b"\r"], ids=["tab", "enter"])
+def test_native_terminal_inserts_and_runs_local_command(
+    native_terminal: Terminal, tmp_path: Path, insert_key: bytes
+) -> None:
+    ui = native_terminal
+    state = StateManager(tmp_path)
+    ui.send(b"/ini")
+    ui.wait(lambda: "Commands ·" in ui.text and "/init" in ui.text, description="Init in catalog")
+    ui.send(insert_key)
+    ui.wait(
+        lambda: "/init" in ui.text and "Commands ·" not in ui.text,
+        description="Init inserted into composer",
+    )
+    assert "Running /init" not in ui.text
+    assert not state.blueprint_path.exists()
+
+    ui.send(b'--project-name "Native PTY"\r')
+    ui.wait(
+        lambda: "Initialized Omnix CLI project" in ui.text and "Finished successfully." in ui.text,
+        description="Successful init output",
+    )
+    assert state.load_blueprint().project_name == "Native PTY"
+    ui.send(b"\x04")
+    assert ui.wait_for_exit() == 0
+    ui.assert_mode_restored()
+
+
+def test_native_terminal_interrupts_and_recovers(native_terminal: Terminal, tmp_path: Path) -> None:
+    ui = native_terminal
+    # Use a separate workspace so the command blocks on a real read while
+    # the bridge can still refresh context after the command is interrupted.
+    blueprint = StateManager(tmp_path / "blocked").blueprint_path
+    blueprint.parent.mkdir(parents=True)
+    os.mkfifo(blueprint)
+
+    with ExitStack() as stack:
+
+        def command_is_reading() -> bool:
+            try:
+                writer = os.open(blueprint, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    return False
+                raise
+            # With no bytes sent and the writer held open, the read stays blocked.
+            stack.callback(os.close, writer)
+            return True
+
+        ui.send(b"/blueprint --workspace blocked\r")
+        ui.wait(command_is_reading, description="Blueprint command waiting on local input")
+        ui.send(b"\x03")
+        ui.wait(
+            lambda: "Command exited with status" in ui.text,
+            description="Interrupted command completion",
+        )
+
+    ui.send(b'/init --project-name "Recovered"\r')
+    ui.wait(
+        lambda: "Initialized Omnix CLI project" in ui.text and "Finished successfully." in ui.text,
+        description="Successful command after Ctrl+C",
+    )
+    assert StateManager(tmp_path).load_blueprint().project_name == "Recovered"
+    ui.send(b"\x04")
+    assert ui.wait_for_exit() == 0
+    ui.assert_mode_restored()
