@@ -70,7 +70,9 @@ Before reinitializing an existing workspace, see [what `omnix init --force` rese
 
 Inside the terminal, type `/` to find commands. Use the arrow keys to select a
 command, Enter or Tab to insert it, and Enter to run it. Type a normal message
-to talk to the Master Agent. Use `omnix tui --plain` for a linear transcript.
+to talk to the Master Agent. In the native prompt, Left and Right move by whole
+characters, and Backspace and Delete remove them whole, including accented
+letters and joined emoji. Use `omnix tui --plain` for a linear transcript.
 
 <details>
 <summary>See command discovery and workspace setup in the running app</summary>
