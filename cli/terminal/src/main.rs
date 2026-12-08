@@ -210,6 +210,7 @@ impl EngineBridge {
         process
             .args(["-m", "omnix_cli.bridge", "--workspace"])
             .arg(workspace)
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
