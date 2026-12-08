@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from omnix_cli.cli.main import app
@@ -122,3 +123,28 @@ def test_chat_records_master_output_in_memory(tmp_path: Path) -> None:
     output = memory.agent_outputs[0]
     assert output.role == "master"
     assert output.content["user_message"] == "Build authentication"
+
+
+def test_init_and_reopen_workspace_with_spaces_and_unicode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "Omnix Projects" / "Café"
+    workspace.mkdir(parents=True)
+
+    result = runner.invoke(app, ["init", "--workspace", str(workspace), "--project-name", "Café"])
+
+    assert result.exit_code == 0, result.output
+    assert (workspace / ".project").is_dir()
+    assert not (tmp_path / ".project").exists()
+    assert not (tmp_path / "Omnix Projects" / ".project").exists()
+
+    monkeypatch.chdir(workspace)
+    blueprint = ProjectBlueprint.model_validate_json(
+        (workspace / ".project" / "project.blueprint.json").read_text(encoding="utf-8")
+    )
+    assert blueprint.project_name == "Café"
+
+    reopened = runner.invoke(app, ["blueprint"])
+
+    assert reopened.exit_code == 0, reopened.output
+    assert "Café" in reopened.output
