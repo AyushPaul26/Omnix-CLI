@@ -89,6 +89,7 @@ def loopback_api(monkeypatch: pytest.MonkeyPatch):
     if existing_no_proxy:
         loopback_hosts = f"{loopback_hosts},{existing_no_proxy}"
     monkeypatch.setenv("NO_PROXY", loopback_hosts)
+    monkeypatch.setenv("no_proxy", loopback_hosts)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
     server.recorded = []  # type: ignore[attr-defined]
