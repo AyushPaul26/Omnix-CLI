@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -74,12 +75,21 @@ class LoopbackHandler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def loopback_api():
+def loopback_api(monkeypatch: pytest.MonkeyPatch):
     """Run the real OmnixApi client against a loopback-only HTTP fixture.
 
     The server binds a dynamically assigned port on 127.0.0.1, uses synthetic
     credentials held in memory, and needs no network access beyond loopback.
+    A fixture-scoped NO_PROXY override keeps httpx from sending the request
+    through an environment proxy (HTTP_PROXY and friends), which would leave
+    loopback.
     """
+    loopback_hosts = "127.0.0.1,localhost"
+    existing_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
+    if existing_no_proxy:
+        loopback_hosts = f"{loopback_hosts},{existing_no_proxy}"
+    monkeypatch.setenv("NO_PROXY", loopback_hosts)
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
     server.recorded = []  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
