@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from omnix_cli.tui import runner
 
@@ -34,6 +34,35 @@ class CommandEncodingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, repr(result.stderr))
         self.assertEqual(result.stdout.decode("utf-8").splitlines(), [text])
         self.assertEqual(result.stderr.decode("utf-8").splitlines(), [text])
+
+
+class WindowsCancellationTests(unittest.TestCase):
+    def test_windows_interrupt_uses_terminate(self) -> None:
+        command = runner.CommandRunner()
+        process = Mock(returncode=None)
+        command.process = process
+        with patch.object(sys, "platform", "win32"):
+            command._signal(runner.signal.SIGINT)
+        process.terminate.assert_called_once_with()
+        process.kill.assert_not_called()
+
+    def test_windows_force_stop_uses_kill(self) -> None:
+        command = runner.CommandRunner()
+        process = Mock(returncode=None)
+        command.process = process
+        with patch.object(sys, "platform", "win32"):
+            command._kill()
+        process.kill.assert_called_once_with()
+        process.terminate.assert_not_called()
+
+    def test_force_stop_tolerates_a_process_that_exits_during_cleanup(self) -> None:
+        command = runner.CommandRunner()
+        process = Mock(returncode=None)
+        process.kill.side_effect = ProcessLookupError
+        command.process = process
+        with patch.object(sys, "platform", "win32"):
+            command._kill()
+        process.kill.assert_called_once_with()
 
 
 if __name__ == "__main__":
