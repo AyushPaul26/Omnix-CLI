@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from typer.testing import CliRunner
@@ -19,6 +22,7 @@ from omnix_cli.integrations.omnix_auth import API_PREFIX, OmnixApi
 SYNTHETIC_PROJECT_ID = "loopback-fixture-project"
 SYNTHETIC_ACCESS_TOKEN = "loopback-fixture-access-token"
 SYNTHETIC_REFRESH_TOKEN = "loopback-fixture-refresh-token"
+SYNTHETIC_WORKSPACE_TASK_ID = "loopback-fixture-task-001"
 FIXTURE_ISSUE = {
     "id": "0560d22c-4047-4c33-b30c-dce343a522eb",
     "state": "open",
@@ -26,6 +30,15 @@ FIXTURE_ISSUE = {
     "issue_number": 14,
     "title": "Keep issue context",
     "html_url": "https://github.com/acme/app/issues/14",
+    "links": [],
+}
+OTHER_REPO_ISSUE = {
+    "id": "9b09b7d5-7d6f-4a1a-9c2f-2f5b6f4b7f42",
+    "state": "closed",
+    "repository_full_name": "acme/notes",
+    "issue_number": 3,
+    "title": "Archive old notebooks",
+    "html_url": "https://github.com/acme/notes/issues/3",
     "links": [],
 }
 
@@ -54,20 +67,73 @@ class FixtureCredentialStore:
 
 
 class LoopbackHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
+    """Serve synthetic issues and record every request the real client makes."""
+
+    def _record(self, body: dict[str, Any] | None = None) -> None:
         self.server.recorded.append(  # type: ignore[attr-defined]
             (
                 self.command,
                 self.path,
                 self.headers.get("Authorization"),
+                body,
             )
         )
-        body = json.dumps([FIXTURE_ISSUE]).encode()
-        self.send_response(200)
+
+    def _respond(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _issues(self) -> list[dict[str, Any]]:
+        return self.server.issues  # type: ignore[attr-defined]
+
+    def do_GET(self) -> None:
+        self._record()
+        parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+        repository = params.get("repository", [None])[0]
+        state = params.get("state", ["all"])[0]
+        rows = [
+            issue
+            for issue in self._issues()
+            if (repository is None or issue["repository_full_name"] == repository)
+            and (state == "all" or issue["state"] == state)
+        ]
+        self._respond(200, rows)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+        length = int(self.headers.get("Content-Length") or 0)
+        payload = json.loads(self.rfile.read(length)) if length else None
+        if parsed.path.endswith("/github/sync"):
+            self._record(payload)
+            repository = params.get("repository", [None])[0]
+            synced = sum(
+                1 for issue in self._issues() if issue["repository_full_name"] == repository
+            )
+            self._respond(200, {"synced": synced})
+            return
+        prefix = "/github/issues/"
+        if prefix in parsed.path and parsed.path.endswith("/links"):
+            self._record(payload)
+            issue_id = parsed.path.split(prefix, 1)[1][: -len("/links")]
+            for issue in self._issues():
+                if issue["id"] == issue_id:
+                    link = {
+                        "linked_type": payload["linked_type"],
+                        "linked_id": payload["linked_id"],
+                    }
+                    issue["links"].append(link)
+                    self._respond(200, link)
+                    return
+            self._respond(404, {"detail": "issue not found"})
+            return
+        self._record(payload)
+        self._respond(404, {"detail": "not found"})
 
     def log_message(self, format: str, *args: Any) -> None:
         # Silence the default stderr logging so test output contains no tokens.
@@ -93,15 +159,17 @@ def loopback_api(monkeypatch: pytest.MonkeyPatch):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
     server.recorded = []  # type: ignore[attr-defined]
+    server.issues = copy.deepcopy([FIXTURE_ISSUE, OTHER_REPO_ISSUE])  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     store = FixtureCredentialStore()
+    api_url = f"http://127.0.0.1:{server.server_address[1]}"
     client = OmnixApi(
         SYNTHETIC_PROJECT_ID,
         store=store,  # type: ignore[arg-type]
-        api_url=f"http://127.0.0.1:{server.server_address[1]}",
+        api_url=api_url,
     )
-    yield SimpleNamespace(client=client, server=server, store=store)
+    yield SimpleNamespace(client=client, server=server, store=store, api_url=api_url)
     client.close()
     server.shutdown()
     thread.join(timeout=5)
@@ -111,9 +179,9 @@ def loopback_api(monkeypatch: pytest.MonkeyPatch):
 def test_real_client_sends_expected_method_and_path(loopback_api) -> None:
     result = loopback_api.client.request("GET", "/github/issues?state=all")
 
-    assert result == [FIXTURE_ISSUE]
+    assert result == [FIXTURE_ISSUE, OTHER_REPO_ISSUE]
     assert loopback_api.server.recorded == [
-        ("GET", f"{API_PREFIX}/github/issues?state=all", f"Bearer {SYNTHETIC_ACCESS_TOKEN}")
+        ("GET", f"{API_PREFIX}/github/issues?state=all", f"Bearer {SYNTHETIC_ACCESS_TOKEN}", None)
     ]
 
 
@@ -130,3 +198,148 @@ def test_issues_list_through_real_client_against_loopback(
         "GET",
         f"{API_PREFIX}/github/issues?state=all",
     )
+
+
+def test_sync_targets_requested_repository_and_state(
+    loopback_api, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(issues, "_api", lambda workspace: loopback_api.client)
+
+    result = CliRunner().invoke(
+        app,
+        ["issues", "sync", "acme/app", "--state", "open", "--workspace", str(tmp_path)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Synced 1 GitHub issues from acme/app." in result.output
+    assert loopback_api.server.recorded == [
+        (
+            "POST",
+            f"{API_PREFIX}/github/sync?repository=acme%2Fapp&state=open",
+            f"Bearer {SYNTHETIC_ACCESS_TOKEN}",
+            {},
+        )
+    ]
+
+
+def test_filtered_listing_excludes_other_repository(
+    loopback_api, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(issues, "_api", lambda workspace: loopback_api.client)
+
+    result = CliRunner().invoke(
+        app, ["issues", "list", "-r", "acme/app", "--workspace", str(tmp_path)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "acme/app #14: Keep issue context" in result.output
+    assert f"Issue ID: {FIXTURE_ISSUE['id']}" in result.output
+    assert "acme/notes" not in result.output
+    assert loopback_api.server.recorded[0][0:2] == (
+        "GET",
+        f"{API_PREFIX}/github/issues?state=all&repository=acme%2Fapp",
+    )
+
+
+def test_link_then_listing_shows_workspace_task(
+    loopback_api, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Each CLI command builds and closes its own client, so hand out a fresh one
+    # per invocation, all pointed at the same fixture server.
+    def fresh_client(workspace: Path) -> OmnixApi:
+        return OmnixApi(
+            SYNTHETIC_PROJECT_ID,
+            store=loopback_api.store,  # type: ignore[arg-type]
+            api_url=loopback_api.api_url,
+        )
+
+    monkeypatch.setattr(issues, "_api", fresh_client)
+    runner = CliRunner()
+
+    linked = runner.invoke(
+        app,
+        [
+            "issues",
+            "link",
+            FIXTURE_ISSUE["id"],
+            "--type",
+            "task",
+            "--target-id",
+            SYNTHETIC_WORKSPACE_TASK_ID,
+            "--workspace",
+            str(tmp_path),
+        ],
+    )
+
+    assert linked.exit_code == 0, linked.output
+    assert f"Linked GitHub issue to task {SYNTHETIC_WORKSPACE_TASK_ID}." in linked.output
+    assert loopback_api.server.recorded[0][0:2] == (
+        "POST",
+        f"{API_PREFIX}/github/issues/{FIXTURE_ISSUE['id']}/links",
+    )
+    assert loopback_api.server.recorded[0][3] == {
+        "linked_type": "task",
+        "linked_id": SYNTHETIC_WORKSPACE_TASK_ID,
+    }
+
+    listed = runner.invoke(app, ["issues", "list", "--workspace", str(tmp_path)])
+
+    assert listed.exit_code == 0, listed.output
+    assert f"linked task:{SYNTHETIC_WORKSPACE_TASK_ID}" in listed.output
+
+
+def test_sync_list_link_journey_on_one_fixture(
+    loopback_api, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fresh_client(workspace: Path) -> OmnixApi:
+        return OmnixApi(
+            SYNTHETIC_PROJECT_ID,
+            store=loopback_api.store,  # type: ignore[arg-type]
+            api_url=loopback_api.api_url,
+        )
+
+    monkeypatch.setattr(issues, "_api", fresh_client)
+    runner = CliRunner()
+    workspace = str(tmp_path)
+
+    synced = runner.invoke(
+        app, ["issues", "sync", "acme/app", "--state", "open", "--workspace", workspace]
+    )
+    assert synced.exit_code == 0, synced.output
+    assert "Synced 1 GitHub issues from acme/app." in synced.output
+
+    listed = runner.invoke(app, ["issues", "list", "-r", "acme/app", "--workspace", workspace])
+    assert listed.exit_code == 0, listed.output
+    assert "acme/notes" not in listed.output
+    issue_ids = re.findall(r"Issue ID: (\S+)", listed.output)
+    assert issue_ids == [FIXTURE_ISSUE["id"]]
+
+    linked = runner.invoke(
+        app,
+        [
+            "issues",
+            "link",
+            issue_ids[0],
+            "--type",
+            "task",
+            "--target-id",
+            SYNTHETIC_WORKSPACE_TASK_ID,
+            "--workspace",
+            workspace,
+        ],
+    )
+    assert linked.exit_code == 0, linked.output
+
+    relisted = runner.invoke(app, ["issues", "list", "-r", "acme/app", "--workspace", workspace])
+    assert relisted.exit_code == 0, relisted.output
+    assert f"linked task:{SYNTHETIC_WORKSPACE_TASK_ID}" in relisted.output
+    assert [request[0:2] for request in loopback_api.server.recorded] == [
+        ("POST", f"{API_PREFIX}/github/sync?repository=acme%2Fapp&state=open"),
+        ("GET", f"{API_PREFIX}/github/issues?state=all&repository=acme%2Fapp"),
+        ("POST", f"{API_PREFIX}/github/issues/{issue_ids[0]}/links"),
+        ("GET", f"{API_PREFIX}/github/issues?state=all&repository=acme%2Fapp"),
+    ]
+    assert loopback_api.server.recorded[2][3] == {
+        "linked_type": "task",
+        "linked_id": SYNTHETIC_WORKSPACE_TASK_ID,
+    }
