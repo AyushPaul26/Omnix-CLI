@@ -67,5 +67,14 @@ jobs:
           $workspace = Join-Path $env:RUNNER_TEMP "Omnix Projects/Café"
           & cli/terminal/target/release/omnix.exe init --workspace $workspace --project-name "Windows smoke"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $blueprintPath = Join-Path $workspace ".project/project.blueprint.json"
+          if (-not (Test-Path -LiteralPath $blueprintPath -PathType Leaf)) {
+            throw "Expected blueprint was not created at $blueprintPath"
+          }
+          $blueprint = Get-Content -LiteralPath $blueprintPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+          if ($blueprint.project_name -cne "Windows smoke") {
+            throw "Expected project_name 'Windows smoke' in $blueprintPath; got '$($blueprint.project_name)'"
+          }
+          Write-Host "Verified blueprint path and project_name: $blueprintPath"
           & cli/terminal/target/release/omnix.exe blueprint --workspace $workspace
           exit $LASTEXITCODE
