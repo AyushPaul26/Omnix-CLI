@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -285,3 +286,60 @@ def test_link_then_listing_shows_workspace_task(
 
     assert listed.exit_code == 0, listed.output
     assert f"linked task:{SYNTHETIC_WORKSPACE_TASK_ID}" in listed.output
+
+
+def test_sync_list_link_journey_on_one_fixture(
+    loopback_api, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fresh_client(workspace: Path) -> OmnixApi:
+        return OmnixApi(
+            SYNTHETIC_PROJECT_ID,
+            store=loopback_api.store,  # type: ignore[arg-type]
+            api_url=loopback_api.api_url,
+        )
+
+    monkeypatch.setattr(issues, "_api", fresh_client)
+    runner = CliRunner()
+    workspace = str(tmp_path)
+
+    synced = runner.invoke(
+        app, ["issues", "sync", "acme/app", "--state", "open", "--workspace", workspace]
+    )
+    assert synced.exit_code == 0, synced.output
+    assert "Synced 1 GitHub issues from acme/app." in synced.output
+
+    listed = runner.invoke(app, ["issues", "list", "-r", "acme/app", "--workspace", workspace])
+    assert listed.exit_code == 0, listed.output
+    assert "acme/notes" not in listed.output
+    issue_ids = re.findall(r"Issue ID: (\S+)", listed.output)
+    assert issue_ids == [FIXTURE_ISSUE["id"]]
+
+    linked = runner.invoke(
+        app,
+        [
+            "issues",
+            "link",
+            issue_ids[0],
+            "--type",
+            "task",
+            "--target-id",
+            SYNTHETIC_WORKSPACE_TASK_ID,
+            "--workspace",
+            workspace,
+        ],
+    )
+    assert linked.exit_code == 0, linked.output
+
+    relisted = runner.invoke(app, ["issues", "list", "-r", "acme/app", "--workspace", workspace])
+    assert relisted.exit_code == 0, relisted.output
+    assert f"linked task:{SYNTHETIC_WORKSPACE_TASK_ID}" in relisted.output
+    assert [request[0:2] for request in loopback_api.server.recorded] == [
+        ("POST", f"{API_PREFIX}/github/sync?repository=acme%2Fapp&state=open"),
+        ("GET", f"{API_PREFIX}/github/issues?state=all&repository=acme%2Fapp"),
+        ("POST", f"{API_PREFIX}/github/issues/{issue_ids[0]}/links"),
+        ("GET", f"{API_PREFIX}/github/issues?state=all&repository=acme%2Fapp"),
+    ]
+    assert loopback_api.server.recorded[2][3] == {
+        "linked_type": "task",
+        "linked_id": SYNTHETIC_WORKSPACE_TASK_ID,
+    }
