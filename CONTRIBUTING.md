@@ -70,6 +70,18 @@ Also inspect every relative Markdown link from the file that contains it, and co
 Start with the project overviews in [#1](https://github.com/bibek200620/Omnix-CLI/issues/1) and [#25](https://github.com/bibek200620/Omnix-CLI/issues/25). If you want a terminal-focused task, review [#63](https://github.com/bibek200620/Omnix-CLI/issues/63) and its related [#62](https://github.com/bibek200620/Omnix-CLI/issues/62). For workspace-path work, read [#67](https://github.com/bibek200620/Omnix-CLI/issues/67) alongside [#66](https://github.com/bibek200620/Omnix-CLI/issues/66) so the related behaviour stays consistent.
 
 After your first PR, ask for a focused review of the next issue's proposed approach if you are unsure how it fits the existing design.
+On Linux and macOS, build the native executable to run the pseudo-terminal
+tests for command insertion, execution, cancellation, and recovery:
+
+```sh
+cargo build --locked --release --manifest-path cli/terminal/Cargo.toml
+(cd cli/engine && OMNIX_NATIVE_BINARY=../terminal/target/release/omnix \
+  uv run --frozen pytest -q tests/test_tui_terminal.py -k native)
+```
+
+The tests use the development Python environment by default. Set
+`OMNIX_PYTHON` to the Python executable of a separately installed engine to
+exercise that environment, as the CLI package checks do.
 
 ## Open a pull request
 

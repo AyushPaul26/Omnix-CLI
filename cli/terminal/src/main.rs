@@ -10,12 +10,15 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(windows))]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::{
     cursor::{SetCursorStyle, Show},
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -29,6 +32,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use serde::Deserialize;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone)]
@@ -210,6 +214,7 @@ impl EngineBridge {
         process
             .args(["-m", "omnix_cli.bridge", "--workspace"])
             .arg(workspace)
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -689,22 +694,20 @@ impl App {
             (KeyCode::Esc, _) if self.focus != Focus::Composer => self.focus = Focus::Composer,
             (KeyCode::Esc, _) => self.notice = Some("Draft kept.".into()),
             (KeyCode::Left, _) if self.focus == Focus::Composer => {
-                self.cursor = self.previous_char_boundary(self.cursor)
+                self.cursor = self.previous_grapheme_boundary()
             }
             (KeyCode::Right, _) if self.focus == Focus::Composer => {
-                self.cursor = self.next_char_boundary(self.cursor)
+                self.cursor = self.next_grapheme_boundary()
             }
             (KeyCode::Home, _) if self.focus == Focus::Composer => {
                 self.cursor = self.input[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
             }
             (KeyCode::End, _) if self.focus == Focus::Composer => {
-                self.cursor = self.input[self.cursor..]
-                    .find('\n')
-                    .map_or(self.input.len(), |i| self.cursor + i)
+                self.cursor = self.line_end_from(self.cursor)
             }
             (KeyCode::Backspace, _) if self.focus == Focus::Composer => {
                 if self.cursor > 0 {
-                    let start = self.previous_char_boundary(self.cursor);
+                    let start = self.previous_grapheme_boundary();
                     self.input.drain(start..self.cursor);
                     self.cursor = start;
                 }
@@ -712,7 +715,7 @@ impl App {
             }
             (KeyCode::Delete, _) if self.focus == Focus::Composer => {
                 if self.cursor < self.input.len() {
-                    let end = self.next_char_boundary(self.cursor);
+                    let end = self.next_grapheme_boundary();
                     self.input.drain(self.cursor..end);
                 }
                 self.after_edit();
@@ -832,6 +835,14 @@ impl App {
     }
 
     fn after_edit(&mut self) {
+        // Insertion or deletion can join characters across the edit.
+        if !self
+            .grapheme_cursor()
+            .is_boundary(&self.input, 0)
+            .expect("the full input is available")
+        {
+            self.cursor = self.next_grapheme_boundary();
+        }
         self.welcome = false;
         self.command_inserted = false;
         self.history_index = None;
@@ -886,18 +897,22 @@ impl App {
         }
     }
 
-    fn previous_char_boundary(&self, at: usize) -> usize {
-        self.input[..at]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index)
+    fn grapheme_cursor(&self) -> GraphemeCursor {
+        GraphemeCursor::new(self.cursor, self.input.len(), true)
     }
 
-    fn next_char_boundary(&self, at: usize) -> usize {
-        self.input[at..]
-            .char_indices()
-            .nth(1)
-            .map_or(self.input.len(), |(index, _)| at + index)
+    fn previous_grapheme_boundary(&self) -> usize {
+        self.grapheme_cursor()
+            .prev_boundary(&self.input, 0)
+            .expect("the full input is available")
+            .unwrap_or(self.cursor)
+    }
+
+    fn next_grapheme_boundary(&self) -> usize {
+        self.grapheme_cursor()
+            .next_boundary(&self.input, 0)
+            .expect("the full input is available")
+            .unwrap_or(self.cursor)
     }
 
     fn paste(&mut self, text: &str) {
@@ -946,44 +961,63 @@ impl App {
         self.cursor = self.input.len();
     }
 
+    fn line_end_from(&self, start: usize) -> usize {
+        self.input[start..]
+            .find('\n')
+            .map_or(self.input.len(), |offset| {
+                let newline = start + offset;
+                newline - usize::from(self.input[..newline].ends_with('\r'))
+            })
+    }
+
     fn move_cursor_vertical(&mut self, upward: bool) {
         let line_start = self.input[..self.cursor]
             .rfind('\n')
             .map_or(0, |index| index + 1);
-        let column = self.input[line_start..self.cursor].chars().count();
-        let target = if upward {
+        let column = self.input[line_start..self.cursor].graphemes(true).count();
+        let target_start = if upward {
             if line_start == 0 {
                 return;
             }
-            let previous_end = line_start - 1;
-            let previous_start = self.input[..previous_end]
+            self.input[..line_start - 1]
                 .rfind('\n')
-                .map_or(0, |index| index + 1);
-            let previous_line = &self.input[previous_start..previous_end];
-            previous_start
-                + previous_line
-                    .char_indices()
-                    .nth(column)
-                    .map_or(previous_line.len(), |(index, _)| index)
+                .map_or(0, |index| index + 1)
         } else {
-            let current_end = self.input[self.cursor..]
-                .find('\n')
-                .map_or(self.input.len(), |index| self.cursor + index);
-            if current_end == self.input.len() {
+            let Some(offset) = self.input[self.cursor..].find('\n') else {
                 return;
-            }
-            let next_start = current_end + 1;
-            let next_end = self.input[next_start..]
-                .find('\n')
-                .map_or(self.input.len(), |index| next_start + index);
-            let next_line = &self.input[next_start..next_end];
-            next_start
-                + next_line
-                    .char_indices()
-                    .nth(column)
-                    .map_or(next_line.len(), |(index, _)| index)
+            };
+            self.cursor + offset + 1
         };
-        self.cursor = target;
+        let target_line = &self.input[target_start..self.line_end_from(target_start)];
+        self.cursor = target_start
+            + target_line
+                .grapheme_indices(true)
+                .nth(column)
+                .map_or(target_line.len(), |(index, _)| index);
+    }
+}
+
+// The legacy Windows console API has no progressive keyboard protocol.
+// Native Windows key events remain available without these optional flags.
+fn set_keyboard_enhancements(output: &mut impl Write, enabled: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = (output, enabled);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if enabled {
+            execute!(
+                output,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+                )
+            )
+        } else {
+            execute!(output, PopKeyboardEnhancementFlags)
+        }
     }
 }
 
@@ -994,16 +1028,23 @@ struct TerminalSession {
 impl TerminalSession {
     fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        if let Err(error) = execute!(
-            io::stdout(),
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
-            ),
-            SetCursorStyle::BlinkingBlock
-        ) {
+        let result = (|| {
+            execute!(
+                io::stdout(),
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                SetCursorStyle::BlinkingBlock
+            )?;
+            set_keyboard_enhancements(&mut io::stdout(), true)
+        })();
+        if let Err(error) = result {
+            let _ = execute!(
+                io::stdout(),
+                SetCursorStyle::DefaultUserShape,
+                Show,
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
             let _ = terminal::disable_raw_mode();
             return Err(error);
         }
@@ -1012,37 +1053,24 @@ impl TerminalSession {
 
     fn suspend(&mut self) -> io::Result<()> {
         if self.active {
-            execute!(
+            let keyboard = set_keyboard_enhancements(&mut io::stdout(), false);
+            let screen = execute!(
                 io::stdout(),
                 SetCursorStyle::DefaultUserShape,
                 Show,
                 DisableMouseCapture,
-                PopKeyboardEnhancementFlags,
                 LeaveAlternateScreen
-            )?;
-            terminal::disable_raw_mode()?;
+            );
+            let raw = terminal::disable_raw_mode();
             self.active = false;
+            keyboard.and(screen).and(raw)?;
         }
         Ok(())
     }
 
     fn resume(&mut self) -> io::Result<()> {
         if !self.active {
-            terminal::enable_raw_mode()?;
-            if let Err(error) = execute!(
-                io::stdout(),
-                EnterAlternateScreen,
-                EnableMouseCapture,
-                PushKeyboardEnhancementFlags(
-                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
-                ),
-                SetCursorStyle::BlinkingBlock
-            ) {
-                let _ = terminal::disable_raw_mode();
-                return Err(error);
-            }
-            self.active = true;
+            *self = Self::enter()?;
         }
         Ok(())
     }
@@ -2207,6 +2235,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyboard_enhancements_follow_the_platform_backend() {
+        let mut output = Vec::new();
+        set_keyboard_enhancements(&mut output, true).unwrap();
+        set_keyboard_enhancements(&mut output, false).unwrap();
+        #[cfg(windows)]
+        assert!(output.is_empty());
+        #[cfg(not(windows))]
+        assert_eq!(output, b"\x1b[>3u\x1b[<1u");
+    }
+
+    #[test]
     fn shift_return_adds_a_line_without_submitting() {
         let mut app = App::default();
         app.focus = Focus::Composer;
@@ -2214,6 +2253,62 @@ mod tests {
         assert_eq!(app.handle_key(KeyCode::Enter, KeyModifiers::SHIFT), None);
         assert_eq!(app.input, "\n");
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn composer_moves_and_deletes_whole_characters() {
+        for character in ["e\u{301}", "👩‍💻", "🇮🇳", "x"] {
+            let mut app = App::default();
+            app.paste(&format!("a{character}b"));
+
+            app.handle_key(KeyCode::Left, KeyModifiers::NONE);
+            assert_eq!(app.cursor, 1 + character.len(), "{character:?}");
+            app.handle_key(KeyCode::Left, KeyModifiers::NONE);
+            assert_eq!(app.cursor, 1, "{character:?}");
+            app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+            assert_eq!(app.cursor, 1 + character.len(), "{character:?}");
+
+            app.handle_key(KeyCode::Backspace, KeyModifiers::NONE);
+            assert_eq!((app.input.as_str(), app.cursor), ("ab", 1), "{character:?}");
+            app.paste(character);
+            app.handle_key(KeyCode::Left, KeyModifiers::NONE);
+            app.handle_key(KeyCode::Delete, KeyModifiers::NONE);
+            assert_eq!((app.input.as_str(), app.cursor), ("ab", 1), "{character:?}");
+        }
+    }
+
+    #[test]
+    fn composer_keeps_the_cursor_outside_newly_joined_characters() {
+        let mut app = App::default();
+        app.paste("👩💻");
+        app.handle_key(KeyCode::Left, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('\u{200d}'), KeyModifiers::NONE);
+        assert_eq!((app.input.as_str(), app.cursor), ("👩‍💻", "👩‍💻".len()));
+        app.handle_key(KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(app.input.is_empty());
+
+        app.paste("e\n\u{301}");
+        app.handle_key(KeyCode::Home, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(
+            (app.input.as_str(), app.cursor),
+            ("e\u{301}", "e\u{301}".len())
+        );
+    }
+
+    #[test]
+    fn composer_line_navigation_preserves_character_boundaries() {
+        let mut app = App::default();
+        app.paste("a\r\ne\u{301}x\r\nq");
+        app.handle_key(KeyCode::Home, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Up, KeyModifiers::NONE);
+        app.handle_key(KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(&app.input[..app.cursor], "a\r\ne\u{301}x");
+
+        app.handle_key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.cursor, 1);
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(&app.input[..app.cursor], "a\r\ne\u{301}");
     }
 
     #[test]
